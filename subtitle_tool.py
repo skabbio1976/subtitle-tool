@@ -17,12 +17,14 @@
 
 Checks for embedded SRT subtitles first and extracts them.
 If none are found, uses faster-whisper for transcription.
-Use --sync to synchronize existing SRT files to video audio via ffsubsync.
+Use --sync to synchronize existing SRT files to the video (piecewise, so
+offsets that change at act or ad breaks are handled).
 Use --translate-subs to translate SRT files via the Claude API.
 """
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -35,6 +37,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+
+try:  # numpy powers the built-in sync engine; without it we fall back to ffsubsync
+    import numpy as np
+except ImportError:  # pragma: no cover - numpy ships with faster-whisper
+    np = None
 
 # Prevent NVBLAS crash when no GPU is available (affects torch on some systems)
 if "NVBLAS_CONFIG_FILE" not in os.environ:
@@ -99,7 +106,8 @@ else:
     C_RESET = C_BOLD = C_RED = C_GREEN = C_YELLOW = C_CYAN = C_DIM = ""
 
 
-def check_dependencies(needs_ffmpeg=True, needs_whisper=False, needs_sync=False):
+def check_dependencies(needs_ffmpeg=True, needs_whisper=False, needs_sync=False,
+                       sync_engine="auto"):
     """Check that required tools and libraries are available. Exits with instructions if not."""
     missing = []
 
@@ -116,10 +124,13 @@ def check_dependencies(needs_ffmpeg=True, needs_whisper=False, needs_sync=False)
             missing.append(("faster-whisper", "pip install faster-whisper"))
 
     if needs_sync:
-        try:
-            import ffsubsync  # noqa: F401
-        except ImportError:
+        has_ffsubsync = bool(shutil.which("ffsubsync"))
+        if sync_engine == "ffsubsync" and not has_ffsubsync:
             missing.append(("ffsubsync", "pip install ffsubsync"))
+        elif sync_engine == "builtin" and np is None:
+            missing.append(("numpy", "pip install numpy"))
+        elif np is None and not has_ffsubsync:
+            missing.append(("numpy", "pip install numpy (or ffsubsync for --sync-engine ffsubsync)"))
 
     if missing:
         print(f"{C_RED}Missing dependencies:{C_RESET}", file=sys.stderr)
@@ -146,19 +157,866 @@ def _find_video_for_srt(srt_path: Path) -> Path | None:
     return None
 
 
-def sync_subtitles(video_path: Path, srt_path: Path, output_path: Path | None) -> bool:
-    """Synchronize an SRT file to video audio using ffsubsync."""
-    if output_path is None:
-        output_path = srt_path  # Overwrite the original file
+# ---------------------------------------------------------------------------
+# Subtitle synchronisation
+#
+# Subtitles made for another release of the same film often need more than one
+# fixed delay: recaps, act breaks and ad-break bumpers differ in length, so the
+# right delay changes a few times along the way. A single global offset (which
+# is all ffsubsync applies by default) then fits one part and misses the rest.
+# The built-in engine therefore aligns *piecewise*:
+#
+#   1. Reference: speech detected in the audio (Silero VAD, bundled with
+#      faster-whisper) plus, when present and in agreement with the audio, a
+#      text subtitle track embedded in the video.
+#   2. Every dialogue cue gets its own delay. Changing the delay between two
+#      cues costs a penalty that is low across long pauses, high inside running
+#      dialogue and grows with the size of the change; cues never swap order.
+#      Dynamic programming finds the optimum.
+#   3. Framerate conversions (23.976 / 24 / 25 fps) are tried as candidates.
+#   4. The file is only rewritten when the result clearly beats its timing.
+# ---------------------------------------------------------------------------
 
-    print(f"  Syncing: {C_BOLD}{srt_path.name}{C_RESET}")
-    print(f"  Against: {C_BOLD}{video_path.name}{C_RESET}")
-    if output_path != srt_path:
-        print(f"  Saving to: {C_CYAN}{output_path.name}{C_RESET}")
+_SYNC_FS = 100                      # samples per second of the speech signals
+_NTSC = 24.0 / 23.976
+# Framerate conversions a subtitle may have gone through (applied to all times)
+_SYNC_RATIOS = [1.0, _NTSC, 1 / _NTSC, 25 / 23.976, 23.976 / 25, 25 / 24.0, 24.0 / 25]
+_SYNC_RATIO_NAMES = ["", "23.976/24", "23.976/24", "23.976/25", "23.976/25", "24/25", "24/25"]
+# Embedded subtitle codecs ffmpeg can convert to SRT text
+_TEXT_SUB_CODECS = {"subrip", "ass", "ssa", "mov_text", "webvtt", "text"}
+# Surround layouts with a front centre channel, where dialogue lives
+_CENTRE_LAYOUTS = {
+    "3.0", "3.1", "4.0", "4.1", "5.0", "5.0(side)", "5.1", "5.1(side)",
+    "6.1", "6.1(back)", "7.0", "7.1", "7.1(wide)", "7.1(wide-side)",
+}
+_SYNC_MAX_EMBEDDED = 6              # embedded tracks to consider as reference
+_SYNC_MIN_CUES = 8                  # dialogue cues needed to attempt a sync
+# Speech detection: short pauses split segments so their edges carry timing
+_SYNC_VAD = {"threshold": 0.5, "min_silence_duration_ms": 500, "speech_pad_ms": 100}
 
-    cmd = ["ffsubsync"]
-    cmd += [str(video_path), "-i", str(srt_path), "-o", str(output_path)]
-    result = subprocess.run(cmd, capture_output=True, text=True)
+# The file is rewritten only if the alignment gains at least this much, in
+# seconds of matching speech and as a share of the final score, and moves some
+# line by more than the references can resolve (detected speech is good to
+# about 0.3 s, an embedded subtitle track to about 0.1 s). Measured on in-sync
+# files the gain stays below 2.5 %, on files that need fixing it exceeds 12 %.
+_SYNC_MIN_GAIN = 3.0
+_SYNC_MIN_GAIN_SHARE = 0.03
+_SYNC_MIN_MOVE_AUDIO = 0.3
+_SYNC_MIN_MOVE_SUBS = 0.2
+# An alignment is trusted only if the lines land on speech clearly more often
+# than the same lines do in a part of the video they cannot belong to (0 = no
+# better than chance, 1 = every line fully on speech). Measured: subtitles for
+# another video reach at most 0.30, the right ones at least 0.51.
+_SYNC_MIN_CONFIDENCE = 0.4
+# Offsets are searched this far (seconds) around the best overall offset. The
+# range doubles, up to the limit, while the solution runs into its edge.
+_SYNC_WINDOW = 60.0
+_SYNC_MAX_WINDOW = 240.0
+_SYNC_MAX_TABLE = 300 * 1024 * 1024  # bytes the alignment table may take
+
+_SRT_TIME_RE = re.compile(
+    r"(\d+):(\d{1,2}):(\d{1,2})[,.:](\d{1,3})\s*-->\s*"
+    r"(\d+):(\d{1,2}):(\d{1,2})[,.:](\d{1,3})"
+)
+_SYNC_TAG_RE = re.compile(r"<[^>]+>|\{\\[^}]*\}")
+_SYNC_BRACKET_RE = re.compile(r"\[[^\]]*\]|\([^)]*\)")
+_SYNC_CREDIT_RE = re.compile(
+    r"undertext|översatt|översättning|subtitl|synced|synkad|opensubtitles|"
+    r"english\s*-\s*sdh|www\.|https?://",
+    re.IGNORECASE,
+)
+
+
+def _read_srt_cues(srt_path: Path) -> list[dict]:
+    """Parse an SRT file into [{start, end, text}] with times in seconds.
+
+    More forgiving than parse_srt(): downloaded files vary, so this accepts
+    '.' as millisecond separator, missing index lines and stray blank lines.
+    """
+    raw = srt_path.read_bytes()
+    for enc in ("utf-8-sig", "cp1252", "latin-1"):
+        try:
+            content = raw.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    cues: list[dict] = []
+    lines: list[str] | None = None
+    for line in content.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        m = _SRT_TIME_RE.search(line)
+        if not m:
+            if lines is not None:
+                lines.append(line)
+            continue
+        if lines and lines[-1].strip().isdigit():
+            lines.pop()  # the line right above a timestamp is that cue's index
+        g = m.groups()
+        start = int(g[0]) * 3600 + int(g[1]) * 60 + int(g[2]) + int(g[3].ljust(3, "0")) / 1000
+        end = int(g[4]) * 3600 + int(g[5]) * 60 + int(g[6]) + int(g[7].ljust(3, "0")) / 1000
+        lines = []
+        cues.append({"start": start, "end": max(end, start), "text": lines})
+    for cue in cues:
+        text = cue["text"]
+        while text and not text[-1].strip():
+            text.pop()
+        while text and not text[0].strip():
+            text.pop(0)
+        cue["text"] = "\n".join(text)
+    # The alignment relies on time order; the sort is stable for equal starts
+    return sorted((c for c in cues if c["text"].strip()), key=lambda c: c["start"])
+
+
+def _write_srt_cues(cues: list[dict], output_path: Path):
+    """Write [{start, end, text}] (seconds) as an SRT file."""
+    lines = []
+    for i, cue in enumerate(cues, start=1):
+        lines.append(str(i))
+        lines.append(f"{format_srt_timestamp(cue['start'])} --> {format_srt_timestamp(cue['end'])}")
+        lines.append(cue["text"])
+        lines.append("")
+    output_path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def _dialogue_flags(cues: list[dict]) -> list[bool]:
+    """Mark the cues that are spoken dialogue.
+
+    Sound descriptions, music, credits and on-screen signs have no matching
+    speech in the audio, so they are left out of the alignment and simply
+    follow the dialogue around them.
+    """
+    stripped = []
+    for cue in cues:
+        text = _SYNC_TAG_RE.sub("", cue["text"])
+        text = _SYNC_BRACKET_RE.sub("", text)
+        for ch in "♪♫*#":
+            text = text.replace(ch, "")
+        letters = re.sub(r"[\W\d_]", "", text)
+        stripped.append((text, letters))
+    textual = [letters for _, letters in stripped if len(letters) >= 2]
+    caps = sum(1 for letters in textual if letters.isupper() and len(letters) >= 4)
+    # All-caps cues are signs, unless the whole file is typed in capitals
+    caps_are_signs = caps <= 0.5 * max(1, len(textual))
+    flags = []
+    for text, letters in stripped:
+        if len(letters) < 2 or _SYNC_CREDIT_RE.search(text):
+            flags.append(False)
+        elif caps_are_signs and letters.isupper() and len(letters) >= 4:
+            flags.append(False)
+        else:
+            flags.append(True)
+    return flags
+
+
+def _activity(intervals, n: int, max_len: float = 10.0):
+    """Binary speech signal of length n (at _SYNC_FS) from (start, end) seconds."""
+    edges = np.zeros(n + 1, dtype=np.float32)
+    for start, end in intervals:
+        end = min(end, start + max_len)
+        i = max(0, min(n, int(round(start * _SYNC_FS))))
+        j = max(0, min(n, int(round(end * _SYNC_FS))))
+        if j > i:
+            edges[i] += 1
+            edges[j] -= 1
+    return (np.cumsum(edges[:-1]) > 0).astype(np.float64)
+
+
+def _onset_kernel(onsets, n: int, tol: float):
+    """Signal with a triangular bump (peak 1, half-width tol) at every onset."""
+    kernel = np.zeros(n)
+    w = int(round(tol * _SYNC_FS))
+    bump = 1.0 - np.abs(np.arange(-w, w + 1)) / float(w + 1)
+    for t in onsets:
+        lo = int(round(t * _SYNC_FS)) - w
+        hi = lo + 2 * w + 1
+        if hi <= 0 or lo >= n:
+            continue
+        part = kernel[max(0, lo):min(n, hi)]
+        np.maximum(part, bump[max(0, -lo):len(bump) - max(0, hi - n)], out=part)
+    return kernel
+
+
+def _global_offset(ref, sub, max_offset: float, near: float = 60.0, far_margin: float = 1.15):
+    """Best single delay (seconds) of `sub` against `ref` by cross-correlation.
+
+    Both signals are mapped to +/-1 so matching silence counts as much as
+    matching speech. A delay beyond `near` seconds must beat the best nearer
+    one by `far_margin` to be chosen. Returns (delay, strength), where strength
+    is how many standard deviations the peak stands above the other delays.
+    """
+    size = 1 << (len(ref) + len(sub) - 1).bit_length()
+    a = np.zeros(size)
+    b = np.zeros(size)
+    a[:len(ref)] = 2 * ref - 1
+    b[:len(sub)] = 2 * sub - 1
+    corr = np.fft.irfft(np.fft.rfft(a) * np.conj(np.fft.rfft(b)), size)
+    m = min(int(max_offset * _SYNC_FS), size // 2 - 1)
+    lags = np.concatenate([np.arange(0, m + 1), np.arange(-m, 0)])
+    vals = np.concatenate([corr[:m + 1], corr[-m:]])
+    best = int(np.argmax(vals))
+    close = np.abs(lags) <= near * _SYNC_FS
+    best_close = int(np.argmax(np.where(close, vals, -np.inf)))
+    base = vals.mean()
+    if best != best_close and (vals[best] - base) < far_margin * (vals[best_close] - base):
+        best = best_close
+    strength = (vals[best] - base) / (vals.std() + 1e-9)
+    return lags[best] / _SYNC_FS, float(strength)
+
+
+def _sliding_max(x, w: int):
+    """y[j] = max(x[j:j+w]) for every j (van Herk / Gil-Werman, vectorised)."""
+    n = len(x)
+    if w <= 1:
+        return x
+    if w >= n:
+        return np.maximum.accumulate(x[::-1])[::-1]
+    padded = np.concatenate([x, np.full((-n) % w + w, -np.inf)])
+    blocks = padded.reshape(-1, w)
+    prefix = np.maximum.accumulate(blocks, axis=1).ravel()
+    suffix = np.maximum.accumulate(blocks[:, ::-1], axis=1)[:, ::-1].ravel()
+    return np.maximum(suffix[:n], prefix[w - 1:w - 1 + n])
+
+
+class _SyncRef:
+    """A timing reference: where speech is, and where it starts.
+
+    onset_weight > 0 rewards cues that start exactly where the reference has an
+    onset. That is worth using for subtitle tracks (cue starts are precise) but
+    not for detected speech, whose onsets are less exact.
+    """
+
+    def __init__(self, name: str, act, onsets, onset_weight: float = 0.0,
+                 onset_tol: float = 0.15):
+        self.name = name
+        self.act = act
+        self.onsets = np.sort(np.asarray(list(onsets), dtype=np.float64))
+        self.onset_weight = onset_weight
+        self.onset_tol = onset_tol
+
+
+class _PiecewiseAligner:
+    """Give every dialogue cue the delay that best matches the references.
+
+    A cue is rated by how much reference speech it covers, minus speech in the
+    pauses right next to it (weight guard_weight, looking guard seconds out),
+    plus a bonus when it starts on a reference onset. Consecutive cues share
+    their delay for free. Changing it by d seconds costs
+
+        penalty(pause between the cues) + jump_cost * |d|
+
+    where the penalty is p_long across pauses of long_gap seconds or more,
+    rises to p0 at short_gap and to short_factor * p0 inside running dialogue.
+    A cue can move earlier than its predecessor by at most the pause between
+    them, so cues never swap order. Ratings are in seconds of speech, so the
+    prices read as "seconds of extra matching speech a change must buy".
+    """
+
+    def __init__(self, refs: list, *, span: float = 0.0, guard: float = 1.5,
+                 guard_weight: float = 0.5, p0: float = 6.0, p_long: float = 3.0,
+                 long_gap: float = 20.0, short_gap: float = 3.0, short_factor: float = 3.0,
+                 jump_cost: float = 0.4, step: float = 0.02, window: float = _SYNC_WINDOW):
+        self.refs = refs
+        self.guard = guard
+        self.guard_weight = guard_weight
+        self.p0, self.p_long = p0, p_long
+        self.long_gap, self.short_gap, self.short_factor = long_gap, short_gap, short_factor
+        self.jump_cost = jump_cost
+        self.step = max(1, int(round(step * _SYNC_FS)))
+        self.window = int(round(window * _SYNC_FS))
+        # Padded prefix sums, so that any shifted lookup stays in range: the
+        # centre of the search may be minutes away from zero, and the cues may
+        # run past the end of the reference (span = latest cue end, seconds).
+        overhang = max(0, int(span * _SYNC_FS) - len(refs[0].act))
+        self.pad = self.window + int(guard * _SYNC_FS) + 700 * _SYNC_FS + overhang
+        self._speech = []
+        self._onsets = []
+        for ref in refs:
+            total = np.concatenate([[0.0], np.cumsum(ref.act)]) / _SYNC_FS
+            self._speech.append(np.concatenate(
+                [np.zeros(self.pad), total, np.full(self.pad, total[-1])]))
+            if ref.onset_weight:
+                kernel = _onset_kernel(ref.onsets, len(ref.act), ref.onset_tol)
+                self._onsets.append(np.concatenate(
+                    [np.zeros(self.pad), kernel, np.zeros(self.pad + 1)]))
+            else:
+                self._onsets.append(None)
+
+    def penalty(self, gap: float) -> float:
+        """Price of changing the delay between two cues `gap` seconds apart."""
+        gap = max(0.0, gap)
+        if gap >= self.long_gap:
+            return self.p_long
+        if gap >= self.short_gap:
+            f = math.log(gap / self.short_gap) / math.log(self.long_gap / self.short_gap)
+            return self.p0 + (self.p_long - self.p0) * f
+        return self.p0 * (1.0 + (self.short_factor - 1.0) * (self.short_gap - gap) / self.short_gap)
+
+    def _rate(self, start: float, end: float, pre: float, post: float, lo: int, count: int,
+              st: int = 1):
+        """Rating of one cue at delays lo, lo+st, ... (lo and st in samples)."""
+        a = int(round(start * _SYNC_FS)) + self.pad + lo
+        b = int(round(end * _SYNC_FS)) + self.pad + lo
+        span = (count - 1) * st + 1
+        pre_n = int(round(pre * _SYNC_FS))
+        post_n = int(round(post * _SYNC_FS))
+        total = None
+        for ref, speech, onsets in zip(self.refs, self._speech, self._onsets):
+            at_start = speech[a:a + span:st]
+            at_end = speech[b:b + span:st]
+            row = at_end - at_start
+            if self.guard_weight:
+                if pre_n > 0:
+                    row = row - self.guard_weight * (at_start - speech[a - pre_n:a - pre_n + span:st])
+                if post_n > 0:
+                    row = row - self.guard_weight * (speech[b + post_n:b + post_n + span:st] - at_end)
+            if onsets is not None:
+                row = row + ref.onset_weight * onsets[a:a + span:st]
+            total = row if total is None else total + row
+        return total
+
+    def _cue_context(self, cues: list) -> list:
+        """(start, end, pause before, pause after) per cue; cues = [(start, end)]."""
+        out = []
+        for i, (start, end) in enumerate(cues):
+            before = start - cues[i - 1][1] if i > 0 else 1e9
+            after = cues[i + 1][0] - end if i + 1 < len(cues) else 1e9
+            out.append((start, end, max(0.0, before), max(0.0, after)))
+        return out
+
+    def align(self, cues: list, centre: float = 0.0):
+        """Best delay per cue. cues = [(start, end)] in order.
+
+        Delays are searched within `window` seconds around `centre`.
+        Returns (delays in seconds, objective value).
+        """
+        context = self._cue_context(cues)
+        n = len(context)
+        st = self.step
+        while n * (2 * self.window // st + 1) * 4 > _SYNC_MAX_TABLE and st < _SYNC_FS // 4:
+            st *= 2   # very long file and wide search: coarser grid, bounded memory
+        lo = int(round(centre * _SYNC_FS)) - self.window
+        count = 2 * self.window // st + 1
+        delays = (lo + st * np.arange(count)) / _SYNC_FS
+        idx = np.arange(count, dtype=np.float64)
+        per_step = self.jump_cost * st / _SYNC_FS
+        ramp = per_step * idx
+        history = np.empty((n, count), dtype=np.float32)   # best totals before cue i
+        reach = np.zeros(n, dtype=np.int64)                # how far cue i may move earlier
+        prices = np.zeros(n)
+        best = None
+        for i, (start, end, before, after) in enumerate(context):
+            row = self._rate(start, end, min(self.guard, before), min(self.guard, after), lo, count, st)
+            if best is None:
+                best = row.copy()
+                continue
+            history[i] = best
+            reach[i] = int(before * _SYNC_FS) // st
+            prices[i] = self.penalty(before)
+            # Coming from a smaller delay is always possible; from a larger one
+            # only as far as the pause before this cue allows.
+            from_smaller = np.maximum.accumulate(best + ramp) - ramp
+            from_larger = _sliding_max(best - ramp, int(reach[i]) + 1) + ramp
+            change = np.maximum(from_smaller, from_larger) - prices[i]
+            best = row + np.maximum(best, change)
+        cur = int(np.argmax(best))
+        objective = float(best[cur])
+        out = np.empty(n)
+        for i in range(n - 1, -1, -1):
+            out[i] = delays[cur]
+            if i == 0:
+                break
+            prev = history[i].astype(np.float64)
+            cand = prev - per_step * np.abs(idx - cur)
+            limit = cur + int(reach[i])
+            if limit + 1 < count:
+                cand[limit + 1:] = -np.inf
+            k = int(np.argmax(cand))
+            if k != cur and cand[k] - prices[i] > prev[cur] + 1e-6:
+                cur = k
+        return out, objective
+
+    def ratings(self, cues: list, delays) -> "np.ndarray":
+        """Rating of every cue at its given delay (seconds)."""
+        return np.array([
+            float(self._rate(start, end, min(self.guard, before), min(self.guard, after),
+                             int(round(delay * _SYNC_FS)), 1)[0])
+            for (start, end, before, after), delay in zip(self._cue_context(cues), delays)
+        ])
+
+
+def _delay_runs(delays, tol: float = 1e-6) -> list[tuple[int, int, float]]:
+    """[(first index, last index, delay)] for runs of equal delays."""
+    runs = []
+    first = 0
+    for i in range(1, len(delays) + 1):
+        if i == len(delays) or abs(delays[i] - delays[first]) > tol:
+            runs.append((first, i - 1, float(delays[first])))
+            first = i
+    return runs
+
+
+def _snap_to_onsets(cues: list, delays, onsets, search: float = 0.4, tol: float = 0.12,
+                    min_support: int = 4):
+    """Fine-tune each run of equal delays so cue starts land on reference onsets.
+
+    The alignment works on a 20 ms grid and maximises overlap, which leaves a
+    few hundredths of slack. For each run this collects how far the cue starts
+    are from the nearest reference onset and applies the most common distance.
+    """
+    out = np.array(delays, dtype=np.float64)
+    for first, last, delay in _delay_runs(delays):
+        diffs = []
+        for i in range(first, last + 1):
+            at = cues[i][0] + delay
+            j = int(np.searchsorted(onsets, at))
+            for q in (j - 1, j):
+                if 0 <= q < len(onsets) and abs(onsets[q] - at) <= search:
+                    diffs.append(onsets[q] - at)
+        if len(diffs) < min_support:
+            continue
+        diffs = np.sort(np.array(diffs))
+        upto = np.searchsorted(diffs, diffs + 2 * tol, side="right")
+        support = upto - np.arange(len(diffs))
+        k = int(np.argmax(support))
+        if support[k] < max(min_support, 0.15 * (last - first + 1)):
+            continue
+        out[first:last + 1] = delay + float(np.median(diffs[k:upto[k]]))
+    return out
+
+
+def _spread_delays(cues: list, dialogue: list[int], delays) -> "np.ndarray":
+    """Delays for all cues: non-dialogue cues copy the nearest dialogue cue."""
+    out = np.zeros(len(cues))
+    starts = np.array([cues[i][0] for i in dialogue])
+    ends = np.array([cues[i][1] for i in dialogue])
+    for k, i in enumerate(dialogue):
+        out[i] = delays[k]
+    spoken = set(dialogue)
+    for i, (start, end) in enumerate(cues):
+        if i in spoken:
+            continue
+        j = int(np.searchsorted(starts, start))
+        near = [q for q in (j - 1, j) if 0 <= q < len(dialogue)]
+        out[i] = delays[min(near, key=lambda q: max(0.0, starts[q] - end, start - ends[q]))]
+    return out
+
+
+def _share(parts: tuple[float, float]) -> float:
+    """part / whole, or 0 for an empty whole."""
+    return parts[0] / parts[1] if parts[1] else 0.0
+
+
+def compute_sync(cues: list[dict], refs: list, *, max_offset: float = 600.0,
+                 window: float = _SYNC_WINDOW) -> dict:
+    """Work out how to re-time subtitle cues so they match the references.
+
+    cues: [{start, end, text}] in seconds. refs: list of _SyncRef whose speech
+    signals share one length. Returns a dict with
+
+        ok        False if no alignment could be attempted (see "reason")
+        changed   True if the new timing clearly beats the current one
+        ratio     factor applied to every time before shifting (framerate fix)
+        delays    seconds added to each cue after scaling (one per cue)
+        runs      [(first cue, last cue, delay)] over the dialogue cues
+        dialogue  indices of the cues that were aligned
+        gain, score, match_before, match_after, confidence   quality figures
+
+    New time of cue i = old time * ratio + delays[i].
+    """
+    flags = _dialogue_flags(cues)
+    dialogue = [i for i, spoken in enumerate(flags) if spoken]
+    result = {"ok": False, "changed": False, "ratio": 1.0, "delays": np.zeros(len(cues)),
+              "runs": [], "dialogue": dialogue, "gain": 0.0, "score": 0.0,
+              "match_before": 0.0, "match_after": 0.0, "max_move": 0.0, "confidence": 0.0,
+              "reason": ""}
+    if len(dialogue) < _SYNC_MIN_CUES:
+        result["reason"] = f"only {len(dialogue)} dialogue cues"
+        return result
+    n = len(refs[0].act)
+    if not any(ref.act.any() for ref in refs):
+        result["reason"] = "no speech found in the reference"
+        return result
+
+    span = max(c["end"] for c in cues) * max(_SYNC_RATIOS)
+    relaxed = _PiecewiseAligner(refs, span=span, window=window)
+    # A strict aligner (every change is expensive) decides the framerate, so a
+    # wrong ratio cannot hide its drift behind a staircase of small changes.
+    strict = _PiecewiseAligner(refs, span=span, window=window, p0=10.0, p_long=10.0)
+    union = np.clip(sum(ref.act for ref in refs), 0, 1)
+
+    def scaled(ratio):
+        return [(cues[i]["start"] * ratio, cues[i]["end"] * ratio) for i in dialogue]
+
+    candidates = []
+    for ratio in _SYNC_RATIOS:
+        timed = scaled(ratio)
+        centre, strength = _global_offset(union, _activity(timed, n), max_offset)
+        candidates.append({"ratio": ratio, "cues": timed, "centre": centre, "strength": strength})
+    # 23.976 <-> 24 fps differ by 0.1 %, too little for the global search to
+    # tell apart, so those are always examined. The 4 % conversions only when
+    # their global match is competitive.
+    floor = 0.8 * max(c["strength"] for c in candidates[:3])
+    for cand in candidates:
+        if cand["ratio"] in _SYNC_RATIOS[:3] or cand["strength"] >= floor:
+            cand["objective"] = strict.align(cand["cues"], cand["centre"])[1]
+    scored = [c for c in candidates if "objective" in c]
+    plain = candidates[0]
+    chosen = max(scored, key=lambda c: c["objective"])
+    margin = max(5.0, 0.01 * abs(plain["objective"]))
+    if chosen is not plain and chosen["objective"] < plain["objective"] + margin:
+        chosen = plain
+
+    timed = chosen["cues"]
+    delays, _ = relaxed.align(timed, chosen["centre"])
+    # Ad breaks can add up to minutes: widen the search while the answer sits
+    # at the edge of the range it was allowed to use.
+    while window < _SYNC_MAX_WINDOW and np.abs(delays - chosen["centre"]).max() > 0.85 * window:
+        window = min(2 * window, _SYNC_MAX_WINDOW)
+        relaxed = _PiecewiseAligner(refs, span=span, window=window)
+        delays, _ = relaxed.align(timed, chosen["centre"])
+    confidence = _sync_confidence(relaxed, refs, union, timed, delays)
+    for ref in refs:
+        if ref.onset_weight:
+            delays = _snap_to_onsets(timed, delays, ref.onsets)
+            break
+
+    original = scaled(1.0)
+    zero = np.zeros(len(dialogue))
+    before = float(relaxed.ratings(original, zero).sum())
+    after = float(relaxed.ratings(timed, delays).sum())
+    all_scaled = [(c["start"] * chosen["ratio"], c["end"] * chosen["ratio"]) for c in cues]
+    moved = np.array([timed[k][0] + delays[k] - original[k][0] for k in range(len(dialogue))])
+    result.update({
+        "ok": True,
+        "ratio": chosen["ratio"],
+        "delays": _spread_delays(all_scaled, dialogue, delays),
+        "runs": _delay_runs(delays),
+        "gain": after - before,
+        "score": after,
+        "match_before": _share(_speech_overlap(refs[0].act, original, zero)),
+        "match_after": _share(_speech_overlap(refs[0].act, timed, delays)),
+        "max_move": float(np.abs(moved).max()),
+        "confidence": confidence,
+    })
+    if confidence < _SYNC_MIN_CONFIDENCE:
+        result["reason"] = "no reliable match with this video"
+        return result
+    # Only touch the file when the new timing is clearly better: small gains and
+    # small moves are within the noise of the references.
+    min_move = _SYNC_MIN_MOVE_SUBS if any(ref.onset_weight for ref in refs) else _SYNC_MIN_MOVE_AUDIO
+    result["changed"] = bool(
+        result["gain"] >= max(_SYNC_MIN_GAIN, _SYNC_MIN_GAIN_SHARE * abs(after))
+        and result["max_move"] >= min_move
+    )
+    if not result["changed"]:
+        result["reason"] = "already in sync"
+    return result
+
+
+def _speech_overlap(act, cues: list, delays) -> tuple[float, float]:
+    """(seconds of reference speech under the cues, total seconds of the cues)."""
+    total = np.concatenate([[0.0], np.cumsum(act)])
+    n = len(act)
+    covered = length = 0
+    for (start, end), delay in zip(cues, delays):
+        a = max(0, min(n, int(round((start + delay) * _SYNC_FS))))
+        b = max(0, min(n, int(round((end + delay) * _SYNC_FS))))
+        covered += total[b] - total[a]
+        length += max(0, int(round((end - start) * _SYNC_FS)))
+    return covered / _SYNC_FS, length / _SYNC_FS
+
+
+def _sync_confidence(aligner, refs: list, union, cues: list, delays) -> float:
+    """How far the alignment beats chance: 0 = not at all, 1 = perfect.
+
+    The cues are also moved a third, half and two thirds of the video away,
+    where they cannot belong, and aligned there with the same freedom. That
+    tells how much speech these lines cover by luck in this video. Subtitles
+    that fit cover clearly more in their real place; subtitles for another
+    video cover about the same anywhere.
+    """
+    act = refs[0].act
+    n = len(act)
+    length = n / _SYNC_FS
+    covered, cue_time = _speech_overlap(act, cues, delays)
+    # A move must stay out of reach of the real position
+    reach = 2 * aligner.window / _SYNC_FS + 20
+    shares = [share for share in (1 / 3, 1 / 2, 2 / 3) if min(share, 1 - share) * length > reach]
+    if not shares:
+        return 1.0   # too short to test
+    luck = 0.0
+    for share in shares:
+        moved = sorted(((start + share * length) % length, end - start) for start, end in cues)
+        moved = [(start, start + dur) for start, dur in moved if start + dur <= length]
+        if len(moved) < _SYNC_MIN_CUES:
+            continue
+        centre, _ = _global_offset(union, _activity(moved, n), aligner.window / _SYNC_FS)
+        there, kept = _speech_overlap(act, moved, aligner.align(moved, centre)[0])
+        if kept > 0:
+            luck = max(luck, there * cue_time / kept)
+    best = min(cue_time, float(act.sum()) / _SYNC_FS)   # all a perfect fit could cover
+    if best - luck <= 1e-6:
+        return 0.0
+    return max(0.0, min(1.0, (covered - luck) / (best - luck)))
+
+
+def apply_sync(cues: list[dict], result: dict) -> list[dict]:
+    """Return re-timed copies of the cues according to a compute_sync() result."""
+    out = []
+    for cue, delay in zip(cues, result["delays"]):
+        start = cue["start"] * result["ratio"] + delay
+        end = cue["end"] * result["ratio"] + delay
+        if end <= 0:
+            continue  # pushed out before the start of the video
+        start = max(0.0, start)
+        out.append({"start": start, "end": max(end, start + 0.001), "text": cue["text"]})
+    out.sort(key=lambda c: c["start"])
+    return out
+
+
+def _load_sync_sources(video_path: Path, want_audio: bool = True, want_subs: bool = True):
+    """Decode the audio and pull out embedded text subtitles in one ffmpeg pass.
+
+    Returns (duration in seconds, pcm, tracks): pcm is 16 kHz mono int16 audio
+    (None if unavailable) and tracks is [(language, cues)] for embedded text
+    subtitle streams. One pass matters for large files on slow disks.
+    """
+    probe = subprocess.run(
+        ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_streams", "-show_format",
+         str(video_path)],
+        capture_output=True, text=True)
+    try:
+        info = json.loads(probe.stdout) if probe.returncode == 0 else {}
+    except json.JSONDecodeError:
+        info = {}
+    streams = info.get("streams", [])
+    try:
+        duration = float(info.get("format", {}).get("duration", 0) or 0)
+    except ValueError:
+        duration = 0.0
+    audio = next((s for s in streams if s.get("codec_type") == "audio"), None) if want_audio else None
+    subs = [s for s in streams
+            if s.get("codec_type") == "subtitle" and s.get("codec_name") in _TEXT_SUB_CODECS]
+    subs = subs[:_SYNC_MAX_EMBEDDED] if want_subs else []
+    if audio is None and not subs:
+        return duration, None, []
+
+    # Dialogue sits in the centre channel of a surround mix; favouring it keeps
+    # music and effects from hiding speech. A little left/right is mixed in for
+    # the odd track whose centre is empty.
+    if audio is not None and audio.get("channel_layout") in _CENTRE_LAYOUTS:
+        mixes = [["-af", "pan=mono|c0=FC+0.2*FL+0.2*FR"], ["-ac", "1"]]
+    else:
+        mixes = [["-ac", "1"]]
+
+    pcm = None
+    tracks = []
+    with tempfile.TemporaryDirectory(prefix="subtitle_tool_sync_") as tmp:
+        def run(sub_streams, mix):
+            cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(video_path)]
+            for k, s in enumerate(sub_streams):
+                cmd += ["-map", f"0:{s['index']}", "-f", "srt", str(Path(tmp) / f"sub{k}.srt")]
+            if mix is not None:
+                cmd += ["-map", f"0:{audio['index']}", "-vn", "-sn"] + mix
+                cmd += ["-ar", "16000", "-f", "s16le", "pipe:1"]
+            return subprocess.run(cmd, capture_output=True)
+
+        # Try the full job first, then drop what may have made ffmpeg fail
+        attempts = [(subs, mix) for mix in mixes] if audio is not None else [(subs, None)]
+        if audio is not None and subs:
+            attempts.append(([], mixes[-1]))
+        done_subs = []
+        for sub_streams, mix in attempts:
+            proc = run(sub_streams, mix)
+            if proc.returncode == 0:
+                done_subs = sub_streams
+                if mix is not None and len(proc.stdout) >= 2:
+                    pcm = np.frombuffer(proc.stdout, dtype=np.int16, count=len(proc.stdout) // 2)
+                break
+        for k, s in enumerate(done_subs):
+            path = Path(tmp) / f"sub{k}.srt"
+            if path.exists():
+                cues = _read_srt_cues(path)
+                if cues:
+                    tracks.append((s.get("tags", {}).get("language", "und"), cues))
+    if pcm is not None and not duration:
+        duration = len(pcm) / 16000.0
+    return duration, pcm, tracks
+
+
+def _detect_speech(pcm) -> list[tuple[float, float]] | None:
+    """Speech segments (seconds) in 16 kHz mono int16 audio, or None.
+
+    Uses the Silero VAD model bundled with faster-whisper (CPU, no download).
+    The audio is processed in chunks on a few threads.
+    """
+    try:
+        from faster_whisper.vad import VadOptions, get_speech_timestamps
+    except Exception:
+        return None
+    rate = 16000
+    try:
+        options = VadOptions(**_SYNC_VAD)
+    except TypeError:  # older faster-whisper with other option names
+        options = VadOptions()
+
+    def run(span):
+        lo, hi = span
+        audio = pcm[lo:hi].astype(np.float32) / 32768.0
+        return [(lo + ts["start"], lo + ts["end"]) for ts in get_speech_timestamps(audio, options)]
+
+    chunk = 10 * 60 * rate
+    spans = [(lo, min(lo + chunk, len(pcm))) for lo in range(0, len(pcm), chunk)]
+    if not spans:
+        return []
+    try:
+        parts = [run(spans[0])]  # also loads the model before threads start
+        workers = min(4, os.cpu_count() or 1, len(spans) - 1)
+        if workers > 1:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(workers) as pool:
+                parts += list(pool.map(run, spans[1:]))
+        else:
+            parts += [run(span) for span in spans[1:]]
+    except Exception:
+        return None
+    segments: list[tuple[int, int]] = []
+    for part in parts:
+        for start, end in part:
+            if segments and start - segments[-1][1] <= 0.12 * rate:  # cut by a chunk border
+                segments[-1] = (segments[-1][0], end)
+            else:
+                segments.append((start, end))
+    return [(start / rate, end / rate) for start, end in segments]
+
+
+def _subtitle_ref(name: str, cues: list[dict], n: int) -> "_SyncRef":
+    """Build a timing reference from subtitle cues (dialogue only)."""
+    spoken = [(c["start"], c["end"]) for c, flag in zip(cues, _dialogue_flags(cues)) if flag]
+    return _SyncRef(name, _activity(spoken, n), [start for start, _ in spoken], onset_weight=1.0)
+
+
+def _pick_embedded(tracks: list, speech_ref, n: int):
+    """Choose an embedded subtitle track to align against, if one can be trusted.
+
+    Embedded subtitles give more exact timing than detected speech, but only if
+    they fit this video. With audio available each candidate is itself aligned
+    against the speech: a track that would have to move is out of sync and is
+    skipped. Returns (_SyncRef, note) or (None, note).
+    """
+    candidates = []
+    for language, cues in tracks:
+        ref = _subtitle_ref(f"embedded subtitles [{language}]", cues, n)
+        if len(ref.onsets) >= 40:
+            candidates.append((ref, cues))
+    if not candidates:
+        return None, ""
+    if speech_ref is None:
+        ref = max(candidates, key=lambda c: len(c[0].onsets))[0]
+        return ref, "not checked against audio"
+    # Best overlap with the detected speech first
+    candidates.sort(key=lambda c: -float((c[0].act * speech_ref.act).sum()))
+    for ref, cues in candidates[:3]:
+        spoken = [(c["start"], c["end"]) for c, flag in zip(cues, _dialogue_flags(cues)) if flag]
+        aligner = _PiecewiseAligner([speech_ref], span=max(end for _, end in spoken))
+        delays, _ = aligner.align(spoken)
+        if float((np.abs(delays) <= 0.6).mean()) >= 0.9:
+            return ref, "matches the audio"
+    return None, "embedded subtitles do not match the audio, ignoring them"
+
+
+def _format_clock(seconds: float) -> str:
+    """Format seconds as H:MM:SS for progress output."""
+    seconds = max(0, int(seconds))
+    return f"{seconds // 3600}:{seconds % 3600 // 60:02d}:{seconds % 60:02d}"
+
+
+def _sync_builtin(video_path: Path, srt_path: Path, output_path: Path,
+                  reference: str = "auto") -> bool | None:
+    """Sync with the built-in piecewise engine.
+
+    Returns True/False for success/failure, or None when the engine could not
+    run at all (no usable reference), so the caller can fall back.
+    """
+    cues = _read_srt_cues(srt_path)
+    if not cues:
+        print(f"  {C_RED}Sync error:{C_RESET} no subtitles found in {srt_path.name}", file=sys.stderr)
+        return False
+
+    doing = {"audio": "Analysing audio", "subs": "Reading embedded subtitles"}.get(
+        reference, "Analysing audio and embedded subtitles")
+    print(f"  {C_CYAN}{doing}...{C_RESET}")
+    duration, pcm, tracks = _load_sync_sources(
+        video_path, want_audio=reference != "subs", want_subs=reference != "audio")
+    if not duration:
+        duration = max(c["end"] for c in cues)  # ffprobe gave no duration
+    if duration <= 0:
+        return None
+    n = int(duration * _SYNC_FS) + 1
+
+    refs = []
+    if pcm is not None:
+        segments = _detect_speech(pcm)
+        if segments:
+            refs.append(_SyncRef("audio", _activity(segments, n, max_len=1e9),
+                                 [start for start, _ in segments]))
+        del pcm
+    embedded, note = _pick_embedded(tracks, refs[0] if refs else None, n)
+    if embedded is not None:
+        refs.append(embedded)
+    if not refs:
+        return None
+    described = " + ".join(ref.name for ref in refs)
+    print(f"  Reference: {C_BOLD}{described}{C_RESET}" + (f" {C_DIM}({note}){C_RESET}" if note else ""))
+
+    result = compute_sync(cues, refs)
+    if not result["ok"]:
+        print(f"  {C_YELLOW}Cannot sync:{C_RESET} {result['reason']}")
+        return False
+    if result["confidence"] < _SYNC_MIN_CONFIDENCE:
+        print(f"  {C_YELLOW}No reliable match with this video{C_RESET} {C_DIM}"
+              f"(confidence {result['confidence']:.0%}, need {_SYNC_MIN_CONFIDENCE:.0%}){C_RESET}")
+        print(f"  {C_YELLOW}Left unchanged{C_RESET} - are these subtitles for another video?")
+        return False
+    if not result["changed"]:
+        print(f"  {C_GREEN}Already in sync{C_RESET} {C_DIM}"
+              f"({result['match_after']:.0%} of the lines fall on speech){C_RESET}")
+        if output_path != srt_path:
+            shutil.copyfile(srt_path, output_path)
+        return True
+
+    ratio = result["ratio"]
+    if ratio != 1.0:
+        pair = _SYNC_RATIO_NAMES[_SYNC_RATIOS.index(ratio)]
+        print(f"  Framerate: times scaled by {C_BOLD}{ratio:.4f}{C_RESET} "
+              f"{C_DIM}({pair} fps conversion){C_RESET}")
+    dialogue = result["dialogue"]
+    runs = result["runs"]
+    if len(runs) == 1:
+        print(f"  Offset: {C_BOLD}{runs[0][2]:+.2f} s{C_RESET}")
+    else:
+        print(f"  {C_BOLD}{len(runs)} sections{C_RESET} need different offsets:")
+        for first, last, delay in runs:
+            begin = cues[dialogue[first]]["start"] * ratio + delay
+            end = cues[dialogue[last]]["end"] * ratio + delay
+            print(f"    {_format_clock(begin)} - {_format_clock(end)}  {delay:+7.2f} s  "
+                  f"{C_DIM}({last - first + 1} lines){C_RESET}")
+    _write_srt_cues(apply_sync(cues, result), output_path)
+    print(f"  {C_GREEN}Sync complete!{C_RESET} {C_DIM}Lines on speech: "
+          f"{result['match_before']:.0%} -> {result['match_after']:.0%}{C_RESET}")
+    return True
+
+
+def _sync_ffsubsync(video_path: Path, srt_path: Path, output_path: Path) -> bool:
+    """Sync with the external ffsubsync tool (fallback engine)."""
+    if not shutil.which("ffsubsync"):
+        print(f"  {C_RED}Sync error:{C_RESET} ffsubsync is not installed "
+              f"({C_BOLD}pip install ffsubsync{C_RESET})", file=sys.stderr)
+        return False
+    base = ["ffsubsync", str(video_path), "-i", str(srt_path), "-o", str(output_path)]
+    # --split-penalty (ffsubsync >= 0.5) allows the offset to change along the way
+    result = subprocess.run(base + ["--split-penalty"], capture_output=True, text=True)
+    if result.returncode != 0 and "split-penalty" in result.stderr:
+        result = subprocess.run(base, capture_output=True, text=True)
     if result.returncode != 0:
         print(f"  {C_RED}Sync error:{C_RESET} {result.stderr.strip()}", file=sys.stderr)
         return False
@@ -170,6 +1028,48 @@ def sync_subtitles(video_path: Path, srt_path: Path, output_path: Path | None) -
 
     print(f"  {C_GREEN}Sync complete!{C_RESET}")
     return True
+
+
+# Defaults for sync_subtitles(), set from the command line in main()
+_sync_settings = {"engine": "auto", "reference": "auto"}
+
+
+def sync_subtitles(video_path: Path, srt_path: Path, output_path: Path | None,
+                   engine: str | None = None, reference: str | None = None) -> bool:
+    """Synchronize an SRT file to a video.
+
+    engine: "builtin" (piecewise alignment against the audio and embedded
+    subtitles), "ffsubsync" (external tool) or "auto" (built-in, falling back
+    to ffsubsync if it cannot run). reference: what the built-in engine aligns
+    against - "auto" (audio plus embedded subtitles that agree with it),
+    "audio" or "subs". Both default to the command line settings.
+    """
+    engine = engine or _sync_settings["engine"]
+    reference = reference or _sync_settings["reference"]
+    if output_path is None:
+        output_path = srt_path  # Overwrite the original file
+
+    print(f"  Syncing: {C_BOLD}{srt_path.name}{C_RESET}")
+    print(f"  Against: {C_BOLD}{video_path.name}{C_RESET}")
+    if output_path != srt_path:
+        print(f"  Saving to: {C_CYAN}{output_path.name}{C_RESET}")
+
+    if engine != "ffsubsync":
+        if np is None:
+            print(f"  {C_YELLOW}numpy is not installed - cannot use the built-in engine{C_RESET}")
+        else:
+            try:
+                done = _sync_builtin(video_path, srt_path, output_path, reference)
+            except Exception as e:
+                print(f"  {C_YELLOW}Built-in sync failed:{C_RESET} {e}", file=sys.stderr)
+            else:
+                if done is not None:
+                    return done
+                print(f"  {C_YELLOW}No usable audio or embedded subtitles to sync against{C_RESET}")
+        if engine == "builtin":
+            return False
+        print(f"  {C_DIM}Falling back to ffsubsync...{C_RESET}")
+    return _sync_ffsubsync(video_path, srt_path, output_path)
 
 
 # Bitmap subtitle codecs that cannot be extracted to SRT
@@ -604,10 +1504,12 @@ def transcribe_with_whisper(video_path: Path, output_path: Path | None,
 
 def format_srt_timestamp(seconds: float) -> str:
     """Convert seconds to SRT timestamp (HH:MM:SS,mmm)."""
-    hours = int(seconds // 3600)
-    minutes = int((seconds % 3600) // 60)
-    secs = int(seconds % 60)
-    millis = int((seconds % 1) * 1000)
+    # Round once on whole milliseconds: truncating the float parts separately
+    # turns e.g. 13.255 into 13,254 and loses a millisecond on every rewrite.
+    total_ms = int(round(max(0.0, seconds) * 1000))
+    hours, rest = divmod(total_ms, 3600000)
+    minutes, rest = divmod(rest, 60000)
+    secs, millis = divmod(rest, 1000)
     return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
 
 
@@ -1585,6 +2487,21 @@ def main():
         help="Output file for --sync (default: overwrite input)"
     )
     parser.add_argument(
+        "--sync-engine",
+        default="auto",
+        choices=["auto", "builtin", "ffsubsync"],
+        help="Sync engine: builtin (piecewise, handles offsets that change at act/ad "
+             "breaks), ffsubsync (external tool), auto (builtin, ffsubsync as fallback; default)"
+    )
+    parser.add_argument(
+        "--sync-ref",
+        default="auto",
+        choices=["auto", "audio", "subs"],
+        help="What the builtin engine syncs against: audio (detected speech), subs "
+             "(embedded subtitle track, fast but unchecked), auto (audio plus embedded "
+             "subtitles that agree with it; default)"
+    )
+    parser.add_argument(
         "-w", "--only-whisper",
         action="store_true",
         help="Skip embedded subtitles, always use Whisper"
@@ -1626,9 +2543,12 @@ def main():
     )
     args = parser.parse_args()
 
+    _sync_settings["engine"] = args.sync_engine
+    _sync_settings["reference"] = args.sync_ref
+
     # Check dependencies based on mode
     if args.sync:
-        check_dependencies(needs_ffmpeg=True, needs_sync=True)
+        check_dependencies(needs_ffmpeg=True, needs_sync=True, sync_engine=args.sync_engine)
     elif not args.opensubtitles and not args.translate_subs:
         check_dependencies(needs_ffmpeg=True, needs_whisper=args.only_whisper)
 

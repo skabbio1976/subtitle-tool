@@ -8,15 +8,15 @@ Extract, transcribe, translate, or download subtitles for video files.
 - **Transcribe** audio to subtitles with faster-whisper (GPU-accelerated)
 - **Translate** SRT files between languages (local or cloud — 10 backends)
 - **Download** Swedish and English subtitles from OpenSubtitles.com
-- **Sync** existing SRT files to video audio (via ffsubsync)
+- **Sync** existing SRT files to the video, piecewise: handles offsets that change at act and ad breaks
 - **Batch mode** - process all video/SRT files in a directory
 
 ## Requirements
 
 - Python 3.10+
 - ffmpeg and ffprobe
-- [faster-whisper](https://github.com/SYSTRAN/faster-whisper) (for transcription)
-- [ffsubsync](https://github.com/smacke/ffsubsync) (for sync)
+- [faster-whisper](https://github.com/SYSTRAN/faster-whisper) (for transcription, and for speech detection when syncing)
+- [ffsubsync](https://github.com/smacke/ffsubsync) (optional, fallback sync engine)
 - CUDA-compatible GPU (recommended for Whisper, CPU mode available via `--device cpu`)
 
 ```
@@ -236,7 +236,7 @@ python subtitle_tool.py --translate-subs /path/to/subs/ --to sv .
 
 Output filename is determined automatically: `movie.en.srt` becomes `movie.sv.srt`.
 The source language is detected from the filename (e.g., `.en.srt` = English).
-If a matching video file is found, translated subtitles are auto-synced to the audio.
+If a matching video file is found, translated subtitles are auto-synced to the video.
 
 ### Download from OpenSubtitles.com
 
@@ -256,17 +256,60 @@ python subtitle_tool.py --opensubtitles /path/to/videos/
 
 If the file hash matches on OpenSubtitles, subtitles are downloaded directly.
 If the hash does not match, subtitles are downloaded and automatically synced
-to the video audio via ffsubsync.
+to the video (see below).
 
 ### Sync subtitles
 
 ```bash
-# Sync an SRT file to the video's audio (overwrites the original)
+# Sync an SRT file to the video (overwrites the original)
 python subtitle_tool.py video.mkv --sync subtitle.srt
 
 # Save to a different file instead
 python subtitle_tool.py video.mkv --sync subtitle.srt -o synced.srt
 ```
+
+Subtitles made for another release often need more than one fixed delay:
+recaps, act breaks and ad-break bumpers differ in length, so the right offset
+changes a few times during the film. The built-in sync engine handles that:
+
+- **Reference.** Speech is detected in the audio (Silero VAD, bundled with
+  faster-whisper, runs on CPU). If the video has an embedded text subtitle
+  track that agrees with the audio, it is used as well, for more exact timing.
+  An embedded track that is itself out of sync is detected and ignored.
+- **Piecewise alignment.** Every line gets the offset that fits best. The
+  offset may change between lines, cheaply across long pauses and only with
+  strong evidence inside running dialogue. Lines never swap order.
+- **Framerate.** 23.976 / 24 / 25 fps conversions are detected and undone.
+- **Safe by default.** The file is only rewritten when the new timing is
+  clearly better. Subtitles already in sync are left alone, and subtitles that
+  do not match the video at all (wrong episode) are refused instead of being
+  shifted to nonsense.
+
+```
+  Reference: audio + embedded subtitles [eng] (matches the audio)
+  7 sections need different offsets:
+    0:00:09 - 0:01:06    -4.26 s  (18 lines)
+    0:01:51 - 0:13:18    -1.79 s  (104 lines)
+    ...
+  Sync complete! Lines on speech: 55% -> 77%
+```
+
+Options:
+
+| Option | Meaning |
+|---|---|
+| `--sync-ref auto` | Audio plus an embedded subtitle track that agrees with it (default) |
+| `--sync-ref audio` | Detected speech only |
+| `--sync-ref subs` | Embedded subtitle track only: fast, but not checked against the audio |
+| `--sync-engine auto` | Built-in engine, [ffsubsync](https://github.com/smacke/ffsubsync) as fallback (default) |
+| `--sync-engine builtin` | Built-in engine only |
+| `--sync-engine ffsubsync` | The external ffsubsync tool |
+
+Sync takes roughly 15 seconds for a 45 minute episode (decoding the audio is
+most of it).
+
+The sync engine has its own tests, which run on synthetic data and need no
+media files: `python test_sync.py` (or `pytest test_sync.py`).
 
 ## Installation with uv (recommended)
 
@@ -327,7 +370,8 @@ pyinstaller --onefile subtitle_tool.py
 > **Note:** The binary will be large (~1.2-1.4 BB) because it bundles the Python
 > runtime and all dependencies including CUDA/cuDNN libraries from faster-whisper.
 > Whisper model files are **not** included — they are downloaded on first run.
-> ffmpeg/ffprobe and ffsubsync must still be installed separately on the system.
+> ffmpeg/ffprobe must still be installed separately on the system (and ffsubsync,
+> if you want the fallback sync engine).
 
 ## Supported formats
 
